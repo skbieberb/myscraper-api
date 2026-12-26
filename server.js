@@ -1,4 +1,7 @@
 import crypto from "crypto";
+import dns from "dns";
+import net from "net";
+import { fetch as undiciFetch, Agent } from "undici";
 import express from "express";
 import Database from "better-sqlite3";
 import * as cheerio from "cheerio";
@@ -7,6 +10,77 @@ import TurndownService from "turndown";
 const app = express();
 const db = new Database(process.env.DB_PATH || "/data/accounts.db");
 const turndown = new TurndownService({ headingStyle: "atx" });
+
+const blocked = new net.BlockList();
+[
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+].forEach(([net_, bits]) => blocked.addSubnet(net_, bits, "ipv4"));
+[
+  ["::", 128],
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["ff00::", 8],
+].forEach(([net_, bits]) => blocked.addSubnet(net_, bits, "ipv6"));
+
+function isBlockedAddress(addr) {
+  const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mapped) addr = mapped[1];
+  const family = net.isIP(addr);
+  if (!family) return true;
+  return blocked.check(addr, family === 4 ? "ipv4" : "ipv6");
+}
+
+// Checks every address at connect time (covers redirects and DNS rebinding).
+const safeAgent = new Agent({
+  connect: {
+    lookup(hostname, options, cb) {
+      dns.lookup(hostname, { ...options, all: true }, (err, addrs) => {
+        if (err) return cb(err);
+        if (addrs.some((a) => isBlockedAddress(a.address))) {
+          return cb(new Error("Target address is not allowed"));
+        }
+        if (options && options.all) return cb(null, addrs);
+        cb(null, addrs[0].address, addrs[0].family);
+      });
+    },
+  },
+});
+
+async function safeFetch(url, init) {
+  let current = url;
+  for (let i = 0; i < 5; i++) {
+    const u = new URL(current);
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new Error("Target address is not allowed");
+    }
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    if (net.isIP(host) && isBlockedAddress(host)) {
+      throw new Error("Target address is not allowed");
+    }
+    const resp = await undiciFetch(current, {
+      ...init,
+      dispatcher: safeAgent,
+      redirect: "manual",
+    });
+    if (resp.status >= 300 && resp.status < 400 && resp.headers.get("location")) {
+      current = new URL(resp.headers.get("location"), current).toString();
+      continue;
+    }
+    return resp;
+  }
+  throw new Error("Too many redirects");
+}
 
 const SIGNING_SECRET = process.env.ZEROCLICK_SIGNING_SECRET || "dev_secret";
 
@@ -203,7 +277,7 @@ app.post("/v1/scrape", async (req, res) => {
   }
 
   try {
-    const response = await fetch(url, {
+    const response = await safeFetch(url, {
       headers: { "User-Agent": "Mozilla/5.0 (compatible; MarkdownScraper/1.0)" },
       signal: AbortSignal.timeout(10000),
     });
@@ -231,6 +305,9 @@ app.post("/v1/scrape", async (req, res) => {
       creditsRemaining: account.credits_balance - 1,
     });
   } catch (err) {
+    if (/not allowed/.test(err.message) || /not allowed/.test(String(err.cause && err.cause.message))) {
+      return res.status(400).json({ error: "Target address is not allowed" });
+    }
     return res.status(502).json({ error: "Failed to fetch URL", details: err.message });
   }
 });
