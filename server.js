@@ -6,6 +6,13 @@ import express from "express";
 import Database from "better-sqlite3";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
+import {
+  handleAccessRequest,
+  deriveCreditDelta,
+  shouldApply,
+  isServiceable,
+  formatMoneyUsd,
+} from "@zeroclickai/sellers/stateful";
 
 const app = express();
 const db = new Database(process.env.DB_PATH || "/data/accounts.db");
@@ -82,28 +89,42 @@ async function safeFetch(url, init) {
   throw new Error("Too many redirects");
 }
 
-const SIGNING_SECRET = process.env.ZEROCLICK_SIGNING_SECRET || "dev_secret";
+const SIGNING_SECRET = process.env.ZEROCLICK_SIGNING_SECRET;
+const SIGNING_SECRET_KID = process.env.ZEROCLICK_SIGNING_SECRET_KID;
 
+const SCRAPE_PRICE_USD = process.env.SCRAPE_PRICE_USD || "0.01";
+const priceMatch = SCRAPE_PRICE_USD.match(/^(\d+)(?:\.(\d{1,6}))?$/);
+const PRICE_MICROS = priceMatch
+  ? Number(priceMatch[1]) * 1e6 + Number((priceMatch[2] || "").padEnd(6, "0"))
+  : 0;
+if (!(PRICE_MICROS > 0)) {
+  throw new Error("SCRAPE_PRICE_USD must be a positive amount, like 0.01");
+}
+
+// Money is stored as integer millionths of a dollar. has_credit = 0 means the
+// plan has no credit component (flat subscription), so scrapes are not metered.
 db.exec(`
-  CREATE TABLE IF NOT EXISTS accounts (
+  CREATE TABLE IF NOT EXISTS zc_accounts (
     access_id TEXT PRIMARY KEY,
-    state_version INTEGER NOT NULL DEFAULT 0,
-    lifecycle TEXT NOT NULL DEFAULT 'active',
+    state_version INTEGER NOT NULL,
+    status TEXT NOT NULL,
     period_end TEXT,
-    credits_granted INTEGER NOT NULL DEFAULT 0,
-    credits_reversed INTEGER NOT NULL DEFAULT 0,
-    credits_balance INTEGER NOT NULL DEFAULT 0,
-    plan_id TEXT,
+    has_credit INTEGER NOT NULL,
+    granted_micros INTEGER,
+    reversed_micros INTEGER,
+    balance_micros INTEGER NOT NULL,
+    plan_slug TEXT,
     buyer_email TEXT
   );
 
-  CREATE TABLE IF NOT EXISTS api_keys (
+  CREATE TABLE IF NOT EXISTS zc_api_keys (
     key_hash TEXT PRIMARY KEY,
-    access_id TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (access_id) REFERENCES accounts(access_id)
+    access_id TEXT NOT NULL REFERENCES zc_accounts(access_id),
+    created_at TEXT NOT NULL
   );
 `);
+
+const getAccount = db.prepare("SELECT * FROM zc_accounts WHERE access_id = ?");
 
 app.get("/health", (_req, res) => {
   try {
@@ -114,147 +135,118 @@ app.get("/health", (_req, res) => {
   }
 });
 
-app.use(
-  express.json({
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
-    },
-  })
-);
-
 function hashKey(rawKey) {
   return crypto.createHash("sha256").update(rawKey).digest("hex");
 }
 
-function verifyZeroClickSignature(req) {
-  const sigHeader = req.get("x-zeroclick-signature") || "";
-  if (!req.rawBody || !sigHeader) return false;
-
-  const expected = crypto
-    .createHmac("sha256", SIGNING_SECRET)
-    .update(req.rawBody)
-    .digest("hex");
-
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(sigHeader),
-      Buffer.from(expected)
-    );
-  } catch {
-    return false;
-  }
+function serviceable(account) {
+  return (
+    !!account &&
+    isServiceable({ status: account.status, period: { end: account.period_end } })
+  );
 }
 
-function isServiceable(account) {
-  if (!account || account.lifecycle !== "active") return false;
-  if (account.period_end && new Date(account.period_end) < new Date()) {
-    return false;
-  }
-  return account.credits_balance > 0;
-}
+const applyWrite = db.transaction(({ accessId, entitlement, buyerEmail }) => {
+  const existing = getAccount.get(accessId);
+  if (!shouldApply(existing?.state_version, entitlement.stateVersion)) return;
 
-app.post("/zeroclick/access", (req, res) => {
-  if (!verifyZeroClickSignature(req)) {
-    return res.status(401).json({ error: "Invalid signature" });
-  }
+  const delta = deriveCreditDelta(
+    existing
+      ? {
+          stateVersion: existing.state_version,
+          lifetimeCreditGrantedUsdMicros: existing.granted_micros,
+          lifetimeCreditReversedUsdMicros: existing.reversed_micros,
+        }
+      : null,
+    entitlement
+  );
+  let balance = existing ? existing.balance_micros : 0;
+  if (delta.outcome === "credit") balance += delta.deltaUsdMicros;
+  if (delta.outcome === "debit") balance = Math.max(0, balance - delta.deltaUsdMicros);
 
-  const {
+  db.prepare(`
+    INSERT INTO zc_accounts (
+      access_id, state_version, status, period_end, has_credit,
+      granted_micros, reversed_micros, balance_micros, plan_slug, buyer_email
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(access_id) DO UPDATE SET
+      state_version = excluded.state_version,
+      status = excluded.status,
+      period_end = excluded.period_end,
+      has_credit = excluded.has_credit,
+      granted_micros = excluded.granted_micros,
+      reversed_micros = excluded.reversed_micros,
+      balance_micros = excluded.balance_micros,
+      plan_slug = excluded.plan_slug,
+      buyer_email = COALESCE(excluded.buyer_email, zc_accounts.buyer_email)
+  `).run(
     accessId,
-    stateVersion,
-    lifecycle = "active",
-    periodEnd = null,
-    planId = null,
-    buyerEmail = null,
-    creditsGranted = 0,
-    creditsReversed = 0,
-  } = req.body;
+    entitlement.stateVersion,
+    entitlement.status,
+    entitlement.period.end,
+    entitlement.lifetimeCreditGrantedUsdMicros === null ? 0 : 1,
+    delta.next.lifetimeCreditGrantedUsdMicros,
+    delta.next.lifetimeCreditReversedUsdMicros ?? null,
+    balance,
+    entitlement.plan.slug,
+    buyerEmail
+  );
 
-  if (!accessId || typeof stateVersion !== "number") {
-    return res.status(400).json({ error: "Missing accessId or stateVersion" });
+  if (entitlement.status === "closed") {
+    db.prepare("DELETE FROM zc_api_keys WHERE access_id = ?").run(accessId);
   }
+});
 
-  try {
-    const applyState = db.transaction(() => {
-      const existing = db
-        .prepare("SELECT * FROM accounts WHERE access_id = ?")
-        .get(accessId);
+const accessHandlers = {
+  onWrite(input) {
+    applyWrite(input);
+    return { lifecycle: "active" };
+  },
+  onMint({ accessId }) {
+    if (!getAccount.get(accessId)) return { unknown: true };
+    const apiKey = `sk_live_${crypto.randomBytes(32).toString("hex")}`;
+    db.prepare(
+      "INSERT INTO zc_api_keys (key_hash, access_id, created_at) VALUES (?, ?, ?)"
+    ).run(hashKey(apiKey), accessId, new Date().toISOString());
+    return { apiKey };
+  },
+};
 
-      if (existing && stateVersion <= existing.state_version) {
-        return existing;
-      }
-
-      const prevGranted = existing ? existing.credits_granted : 0;
-      const prevReversed = existing ? existing.credits_reversed : 0;
-      const delta = (creditsGranted - prevGranted) - (creditsReversed - prevReversed);
-      const newBalance = Math.max(0, (existing ? existing.credits_balance : 0) + delta);
-
-      db.prepare(`
-        INSERT INTO accounts (
-          access_id, state_version, lifecycle, period_end,
-          credits_granted, credits_reversed, credits_balance, plan_id, buyer_email
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(access_id) DO UPDATE SET
-          state_version = excluded.state_version,
-          lifecycle = excluded.lifecycle,
-          period_end = excluded.period_end,
-          credits_granted = excluded.credits_granted,
-          credits_reversed = excluded.credits_reversed,
-          credits_balance = excluded.credits_balance,
-          plan_id = excluded.plan_id,
-          buyer_email = COALESCE(excluded.buyer_email, accounts.buyer_email)
-      `).run(
-        accessId,
-        stateVersion,
-        lifecycle,
-        periodEnd,
-        creditsGranted,
-        creditsReversed,
-        newBalance,
-        planId,
-        buyerEmail
+// ZeroClick's account and key calls. The signature covers the raw bytes, so
+// these routes must not go through a JSON body parser first.
+app.post(
+  ["/zeroclick/access", "/zeroclick/access/:accessId/keys"],
+  express.raw({ type: () => true }),
+  async (req, res, next) => {
+    if (!SIGNING_SECRET || !SIGNING_SECRET_KID) {
+      return res.status(503).json({ error: "Billing is not configured" });
+    }
+    try {
+      const result = await handleAccessRequest(
+        {
+          method: req.method,
+          pathAndQuery: req.originalUrl,
+          rawBody: Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0),
+          headers: req.headers,
+        },
+        accessHandlers,
+        {
+          basePath: "/zeroclick/access",
+          remintPolicy: "additive",
+          secrets: { [SIGNING_SECRET_KID]: SIGNING_SECRET },
+          onHandlerError: (err, operation) =>
+            console.error(`ZeroClick ${operation} failed:`, err),
+        }
       );
-
-      return db.prepare("SELECT * FROM accounts WHERE access_id = ?").get(accessId);
-    });
-
-    const updated = applyState();
-    return res.status(200).json({
-      accessId: updated.access_id,
-      lifecycle: updated.lifecycle,
-      creditsBalance: updated.credits_balance,
-    });
-  } catch (err) {
-    console.error("DB error:", err);
-    return res.status(503).json({ error: "Temporary storage error" });
+      if (!result) return next();
+      return res.status(result.status).set(result.headers || {}).json(result.body);
+    } catch (err) {
+      return next(err);
+    }
   }
-});
+);
 
-app.post("/zeroclick/access/:accessId/keys", (req, res) => {
-  if (!verifyZeroClickSignature(req)) {
-    return res.status(401).json({ error: "Invalid signature" });
-  }
-
-  const { accessId } = req.params;
-  const account = db
-    .prepare("SELECT * FROM accounts WHERE access_id = ?")
-    .get(accessId);
-
-  if (!account) {
-    return res.status(404).json({ error: "Account not found" });
-  }
-
-  const plaintextKey = `sk_live_${crypto.randomBytes(24).toString("hex")}`;
-  const keyHash = hashKey(plaintextKey);
-
-  db.prepare(
-    "INSERT INTO api_keys (key_hash, access_id, created_at) VALUES (?, ?, ?)"
-  ).run(keyHash, accessId, new Date().toISOString());
-
-  return res.status(200).json({
-    apiKey: plaintextKey,
-    prefix: plaintextKey.slice(0, 14),
-  });
-});
+app.use(express.json());
 
 app.post("/v1/scrape", async (req, res) => {
   const authHeader = req.get("authorization") || "";
@@ -265,25 +257,37 @@ app.post("/v1/scrape", async (req, res) => {
   }
 
   const keyRecord = db
-    .prepare("SELECT access_id FROM api_keys WHERE key_hash = ?")
+    .prepare("SELECT access_id FROM zc_api_keys WHERE key_hash = ?")
     .get(hashKey(token));
 
   if (!keyRecord) {
     return res.status(401).json({ error: "Invalid API key" });
   }
 
-  const account = db
-    .prepare("SELECT * FROM accounts WHERE access_id = ?")
-    .get(keyRecord.access_id);
+  const account = getAccount.get(keyRecord.access_id);
 
-  if (!isServiceable(account)) {
-    return res.status(403).json({ error: "Account inactive, expired, or out of credits" });
+  if (!serviceable(account)) {
+    return res.status(403).json({ error: "Account inactive or expired" });
   }
 
-  const { url } = req.body;
+  const { url } = req.body || {};
   if (!url || !/^https?:\/\//i.test(url)) {
     return res.status(400).json({ error: "Provide a valid http/https url" });
   }
+
+  const cost = account.has_credit ? PRICE_MICROS : 0;
+  const charged = db
+    .prepare(
+      "UPDATE zc_accounts SET balance_micros = balance_micros - ? WHERE access_id = ? AND balance_micros >= ?"
+    )
+    .run(cost, account.access_id, cost);
+  if (!charged.changes) {
+    return res.status(402).json({ error: "Out of credits" });
+  }
+  const refund = () =>
+    db
+      .prepare("UPDATE zc_accounts SET balance_micros = balance_micros + ? WHERE access_id = ?")
+      .run(cost, account.access_id);
 
   try {
     const response = await safeFetch(url, {
@@ -292,6 +296,7 @@ app.post("/v1/scrape", async (req, res) => {
     });
 
     if (!response.ok) {
+      refund();
       return res.status(502).json({ error: `Target returned ${response.status}` });
     }
 
@@ -303,17 +308,16 @@ app.post("/v1/scrape", async (req, res) => {
     const cleanHtml = $("main").html() || $("article").html() || $("body").html() || "";
     const markdown = turndown.turndown(cleanHtml).trim();
 
-    db.prepare(
-      "UPDATE accounts SET credits_balance = credits_balance - 1 WHERE access_id = ? AND credits_balance > 0"
-    ).run(account.access_id);
-
     return res.json({
       url,
       title,
       markdown,
-      creditsRemaining: account.credits_balance - 1,
+      ...(cost && {
+        creditsRemainingUsd: formatMoneyUsd(getAccount.get(account.access_id).balance_micros),
+      }),
     });
   } catch (err) {
+    refund();
     if (/not allowed/.test(err.message) || /not allowed/.test(String(err.cause && err.cause.message))) {
       return res.status(400).json({ error: "Target address is not allowed" });
     }
