@@ -31,6 +31,15 @@ db.exec(`
   );
 `);
 
+app.get("/health", (_req, res) => {
+  try {
+    db.prepare("SELECT 1").get();
+    return res.status(200).json({ status: "ok" });
+  } catch {
+    return res.status(503).json({ status: "unavailable" });
+  }
+});
+
 app.use(
   express.json({
     verify: (req, _res, buf) => {
@@ -236,4 +245,23 @@ app.post("/v1/scrape", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Scraper API running on http://localhost:${PORT}`));
+const server = app.listen(PORT, () =>
+  console.log(`Scraper API running on http://localhost:${PORT}`)
+);
+
+function shutdown(signal) {
+  console.log(`${signal} received, shutting down`);
+  const force = setTimeout(() => process.exit(1), 10000);
+  force.unref();
+  server.close(() => {
+    try {
+      db.close();
+    } catch (err) {
+      console.error("Error closing database:", err);
+    }
+    process.exit(0);
+  });
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
